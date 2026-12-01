@@ -106,6 +106,30 @@ from .microduck_ballet_turn_env_cfg import (
     make_microduck_ballet_turn_env_cfg,
     MicroduckBalletTurnRlCfg,
 )
+from .microduck_ballet_bow_env_cfg import (
+    make_microduck_ballet_bow_env_cfg,
+    MicroduckBalletBowRlCfg,
+)
+from .microduck_dance_env_cfg import (
+    make_microduck_dance_env_cfg,
+    MicroduckDanceRlCfg,
+)
+from .microduck_owl_look_env_cfg import (
+    make_microduck_owl_look_env_cfg,
+    MicroduckOwlLookRlCfg,
+)
+from .microduck_back_kick_env_cfg import (
+    make_microduck_back_kick_env_cfg,
+    MicroduckBackKickRlCfg,
+)
+from .microduck_moonwalk_env_cfg import (
+    make_microduck_moonwalk_env_cfg,
+    MicroduckMoonwalkRlCfg,
+)
+from .microduck_passe_env_cfg import (
+    make_microduck_passe_env_cfg,
+    MicroduckPasseRlCfg,
+)
 from .backlash import make_backlash_variant
 
 # Ballet task — graceful tiptoe walking gait (demipointe / pointe)
@@ -132,6 +156,60 @@ register_mjlab_task(
     env_cfg=make_microduck_ballet_turn_env_cfg(),
     play_env_cfg=make_microduck_ballet_turn_env_cfg(play=True),
     rl_cfg=MicroduckBalletTurnRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Ballet Bow task — Grounded Reverence plie bow & rise (phase-driven)
+register_mjlab_task(
+    task_id="Mjlab-BalletBow-Flat-MicroDuck",
+    env_cfg=make_microduck_ballet_bow_env_cfg(),
+    play_env_cfg=make_microduck_ballet_bow_env_cfg(play=True),
+    rl_cfg=MicroduckBalletBowRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dance task — Beat Bounce & Head Groove (phase-driven)
+register_mjlab_task(
+    task_id="Mjlab-Dance-Flat-MicroDuck",
+    env_cfg=make_microduck_dance_env_cfg(),
+    play_env_cfg=make_microduck_dance_env_cfg(play=True),
+    rl_cfg=MicroduckDanceRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Owl Look-back task — +155 deg backward peek & curious head-tilt (phase-driven)
+register_mjlab_task(
+    task_id="Mjlab-OwlLook-Flat-MicroDuck",
+    env_cfg=make_microduck_owl_look_env_cfg(),
+    play_env_cfg=make_microduck_owl_look_env_cfg(play=True),
+    rl_cfg=MicroduckOwlLookRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Arabesque High Back Kick task — single-leg backward kick & return (phase-driven)
+register_mjlab_task(
+    task_id="Mjlab-BackKick-Flat-MicroDuck",
+    env_cfg=make_microduck_back_kick_env_cfg(),
+    play_env_cfg=make_microduck_back_kick_env_cfg(play=True),
+    rl_cfg=MicroduckBackKickRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Moonwalk showcase — alternating popped-heel backward glide & return (phase-driven)
+register_mjlab_task(
+    task_id="Mjlab-Moonwalk-Flat-MicroDuck",
+    env_cfg=make_microduck_moonwalk_env_cfg(),
+    play_env_cfg=make_microduck_moonwalk_env_cfg(play=True),
+    rl_cfg=MicroduckMoonwalkRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Passé / Flamingo 1-leg balance hold & clean return (phase-driven)
+register_mjlab_task(
+    task_id="Mjlab-Passe-Flat-MicroDuck",
+    env_cfg=make_microduck_passe_env_cfg(),
+    play_env_cfg=make_microduck_passe_env_cfg(play=True),
+    rl_cfg=MicroduckPasseRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
