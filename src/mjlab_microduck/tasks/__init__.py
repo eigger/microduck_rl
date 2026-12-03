@@ -130,6 +130,14 @@ from .microduck_passe_env_cfg import (
     make_microduck_passe_env_cfg,
     MicroduckPasseRlCfg,
 )
+from .microduck_passe_pivot_env_cfg import (
+    make_microduck_passe_pivot_env_cfg,
+    MicroduckPassePivotRlCfg,
+)
+from .microduck_arabesque_pivot_env_cfg import (
+    make_microduck_arabesque_pivot_env_cfg,
+    MicroduckArabesquePivotRlCfg,
+)
 from .backlash import make_backlash_variant
 
 # Ballet task — graceful tiptoe walking gait (demipointe / pointe)
@@ -210,6 +218,24 @@ register_mjlab_task(
     env_cfg=make_microduck_passe_env_cfg(),
     play_env_cfg=make_microduck_passe_env_cfg(play=True),
     rl_cfg=MicroduckPasseRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Passé Alternating 180° Pivot Turn (phase-driven, 5 zero-slip alternating steps)
+register_mjlab_task(
+    task_id="Mjlab-PassePivot-Flat-MicroDuck",
+    env_cfg=make_microduck_passe_pivot_env_cfg(),
+    play_env_cfg=make_microduck_passe_pivot_env_cfg(play=True),
+    rl_cfg=MicroduckPassePivotRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Arabesque Alternating 180° Pivot Turn (phase-driven, 5 zero-slip alternating steps)
+register_mjlab_task(
+    task_id="Mjlab-ArabesquePivot-Flat-MicroDuck",
+    env_cfg=make_microduck_arabesque_pivot_env_cfg(),
+    play_env_cfg=make_microduck_arabesque_pivot_env_cfg(play=True),
+    rl_cfg=MicroduckArabesquePivotRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

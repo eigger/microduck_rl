@@ -5,9 +5,9 @@ Episodic grounded expressive motion matching the runtime ``ground_pick`` phase c
     ``period = 4.0 s`` and ``randomize_phase = False`` (starts at ``φ = 0``).
   - ``φ ∈ [0.00, 0.18)`` (0.00–0.72 s): shift weight onto left stance foot and
     tuck right leg forward-up into a classical Passé / Flamingo pose.
-  - ``φ ∈ [0.18, 0.48)`` (0.72–1.92 s): 1.20 s statue-still 1-leg Passé hold
-    (``RF ≈ (+53, -71, z=128) mm``, ``self_ncon=0``, proud upright ``HOME`` head).
-  - ``φ ∈ [0.48, 0.64)`` (1.92–2.56 s): controlled return to double support.
+  - ``φ ∈ [0.18, 0.44)`` (0.72–1.76 s): 1.04 s statue-still 1-leg Passé hold
+    (``RF ≈ (+79, -101, z=108) mm``, ``self_ncon=0``, proud upright ``HOME`` head).
+  - ``φ ∈ [0.44, 0.64)`` (1.76–2.56 s): controlled return to double support.
   - ``φ ∈ [0.64, 1.00)`` (2.56–4.00 s): upright ``HOME_FRAME`` rest
     (matches runtime auto-exit at ``φ = 0.70`` / ``2.80 s``).
 """
@@ -195,7 +195,12 @@ def make_microduck_passe_env_cfg(
     )
     cfg.rewards["passe_head_poise"] = RewardTermCfg(
         func=microduck_mdp.passe_head_poise_penalty,
-        weight=-4.0,
+        weight=-5.0,
+    )
+    cfg.rewards["passe_pitch_guard"] = RewardTermCfg(
+        func=microduck_mdp.passe_pitch_guard_penalty,
+        weight=-5.0,
+        params={"max_pitch_deg": 6.0},
     )
     cfg.rewards["passe_rest_feet_flat"] = RewardTermCfg(
         func=microduck_mdp.passe_rest_feet_flat_penalty,
@@ -251,7 +256,7 @@ def make_microduck_passe_env_cfg(
     cfg.terminations["fell_over"] = TerminationTermCfg(
         func=mdp.bad_orientation,
         time_out=False,
-        params={"limit_angle": math.radians(40.0)},
+        params={"limit_angle": math.radians(50.0)},
     )
     cfg.terminations["fell_down"] = TerminationTermCfg(
         func=microduck_mdp.root_height_below,
@@ -470,8 +475,8 @@ def make_microduck_passe_env_cfg(
             "reward_name": "action_rate_l2",
             "weight_stages": [
                 {"step": 0, "weight": -0.05},
-                {"step": 250 * NUM_STEPS_PER_ENV, "weight": -0.14},
-                {"step": 550 * NUM_STEPS_PER_ENV, "weight": -0.24},
+                {"step": 300 * NUM_STEPS_PER_ENV, "weight": -0.14},
+                {"step": 600 * NUM_STEPS_PER_ENV, "weight": -0.24},
             ],
         },
     )
@@ -511,7 +516,7 @@ MicroduckPasseRlCfg = RslRlOnPolicyRunnerCfg(
     ),
     wandb_project="mjlab_microduck",
     experiment_name="passe",
-    run_name="run01_passe",
+    run_name="run03_passe_open",
     save_interval=100,
     num_steps_per_env=NUM_STEPS_PER_ENV,
     max_iterations=800,

@@ -5308,6 +5308,101 @@ class GroundPickPhaseCommandCfg(UniformVelocityCommandCfg):
         return GroundPickPhaseCommand(self, env)
 
 
+class PivotPhaseCommand(GroundPickPhaseCommand):
+    """Non-wrapping phase command with reverse-curriculum mid-turn spawns for alternating pivot turns."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._mid_spawn_fraction = float(getattr(cfg, "mid_spawn_fraction", 0.0))
+        self._mid_spawn_phases = tuple(
+            getattr(cfg, "mid_spawn_phases", (0.0655, 0.1405, 0.2155, 0.2905, 0.3655, 0.4405, 0.5155, 0.650))
+        )
+
+    def compute(self, dt: float) -> None:
+        self._gp_phase = (self._gp_phase + dt / self._period).clamp(max=0.999)
+        self.vel_command_b[:, 0] = torch.cos(2 * torch.pi * self._gp_phase)
+        self.vel_command_b[:, 1] = torch.sin(2 * torch.pi * self._gp_phase)
+        self.vel_command_b[:, 2] = 0.0
+
+    def reset(self, env_ids: torch.Tensor | None) -> dict:
+        if env_ids is None or len(env_ids) == 0:
+            return {}
+        env_ids = env_ids.to(self.device, dtype=torch.long)
+        n = len(env_ids)
+        B = self.num_envs
+        env = self._env
+        asset: Entity = env.scene["robot"]
+
+        if self._mid_spawn_fraction > 0.0 and len(self._mid_spawn_phases) > 0:
+            is_mid = torch.rand(n, device=self.device) < self._mid_spawn_fraction
+            choices = torch.tensor(self._mid_spawn_phases, device=self.device, dtype=torch.float32)
+            idx = torch.randint(0, len(self._mid_spawn_phases), (n,), device=self.device)
+            phi0 = torch.where(is_mid, choices[idx], torch.zeros(n, device=self.device))
+        else:
+            is_mid = torch.zeros(n, dtype=torch.bool, device=self.device)
+            phi0 = torch.zeros(n, device=self.device)
+
+        self._gp_phase[env_ids] = phi0
+        self.vel_command_b[env_ids, 0] = torch.cos(2 * torch.pi * phi0)
+        self.vel_command_b[env_ids, 1] = torch.sin(2 * torch.pi * phi0)
+        self.vel_command_b[env_ids, 2] = 0.0
+
+        mid_ids = env_ids[is_mid]
+        n_steps = int(getattr(self.cfg, "n_steps", 8))
+        if len(mid_ids) > 0:
+            mid_phi = phi0[is_mid]
+            _, _, _, l_hy0, r_hy0, _ = pivot_phase_schedule(mid_phi, n_steps=n_steps)
+            yaw_m = torch.rand(len(mid_ids), device=self.device) * (2.0 * math.pi) - math.pi
+            cy, sy = torch.cos(0.5 * yaw_m), torch.sin(0.5 * yaw_m)
+            z_base = torch.full((len(mid_ids),), 0.117, device=self.device) + _env_origin_z(env, mid_ids)
+            env.sim.data.qpos[mid_ids, 2] = z_base
+            env.sim.data.qpos[mid_ids, 3] = cy
+            env.sim.data.qpos[mid_ids, 4] = 0.0
+            env.sim.data.qpos[mid_ids, 5] = 0.0
+            env.sim.data.qpos[mid_ids, 6] = sy
+            env.sim.data.qvel[mid_ids, :6] = 0.0
+
+            servo_ids = _servo_joint_ids(env, asset)
+            cols = torch.tensor([7 + j for j in servo_ids], device=self.device, dtype=torch.long)
+            vcols = torch.tensor([6 + j for j in _servo_joint_ids(env, asset)], device=self.device, dtype=torch.long)
+            jp_def = _servo_default_joint_pos(env, asset)[mid_ids].clone()
+            jp_def[:, 0] = l_hy0
+            jp_def[:, 9] = r_hy0
+            env.sim.data.qpos[mid_ids.unsqueeze(1), cols.unsqueeze(0)] = jp_def
+            env.sim.data.qvel[mid_ids.unsqueeze(1), vcols.unsqueeze(0)] = 0.0
+
+        _, _, tgt_dyaw0, _, _, _ = pivot_phase_schedule(phi0, n_steps=n_steps)
+        quat = env.sim.data.qpos[env_ids, 3:7]
+        w, x, y, z = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
+        fx = 1.0 - 2.0 * (y * y + z * z)
+        fy = 2.0 * (x * y + w * z)
+        cur_yaw = torch.atan2(fy, fx)
+
+        if not hasattr(env, "_pivot_spawn_xy") or env._pivot_spawn_xy.shape[0] != B:
+            env._pivot_spawn_xy = torch.zeros((B, 2), device=self.device)
+            env._pivot_spawn_yaw = torch.zeros(B, device=self.device)
+            env._pivot_is_full_ep = torch.ones(B, dtype=torch.bool, device=self.device)
+        env._pivot_spawn_xy[env_ids] = env.sim.data.qpos[env_ids, :2].detach().clone()
+        spawn_yaw = cur_yaw - tgt_dyaw0
+        env._pivot_spawn_yaw[env_ids] = torch.atan2(torch.sin(spawn_yaw), torch.cos(spawn_yaw))
+        env._pivot_is_full_ep[env_ids] = ~is_mid
+        env._pivot_cmd_sets_spawn = True
+        return {}
+
+
+@_dataclass(kw_only=True)
+class PivotPhaseCommandCfg(GroundPickPhaseCommandCfg):
+    class_type: type = PivotPhaseCommand
+    period: float = 5.0
+    n_steps: int = 8
+    randomize_phase: bool = False
+    mid_spawn_fraction: float = 0.0
+    mid_spawn_phases: tuple[float, ...] = (0.0655, 0.1405, 0.2155, 0.2905, 0.3655, 0.4405, 0.5155, 0.650)
+
+    def build(self, env: ManagerBasedRlEnv) -> "PivotPhaseCommand":
+        return PivotPhaseCommand(self, env)
+
+
 # --------------------------------------------------------------------------- #
 # Unified pose command machinery                                               #
 # --------------------------------------------------------------------------- #
@@ -12058,25 +12153,25 @@ def moonwalk_upright_penalty(
 # === Passe (Flamingo 1-Leg Balance Hold) ===
 # Phase schedule (period = 4.0 s, randomize_phase = False, runtime auto-exit at phi=0.70 / 2.80 s):
 #   phi in [0.00, 0.18): smoothstep 0 -> 1 (0.00-0.72 s, shift left & tuck right leg forward-up)
-#   phi in [0.18, 0.48): 1.0 hold (1.20 s statue-still Passe balance, 0.72-1.92 s)
-#   phi in [0.48, 0.64): smoothstep 1 -> 0 (1.92-2.56 s, controlled two-foot descent)
+#   phi in [0.18, 0.44): 1.0 hold (1.04 s statue-still Passe balance, 0.72-1.76 s)
+#   phi in [0.44, 0.64): smoothstep 1 -> 0 (1.76-2.56 s, controlled two-foot descent)
 #   phi in [0.64, 1.00): 0.0 upright HOME_FRAME rest (2.56-4.00 s)
 
 _PASSE_APEX_POSE = (
     0.00,    # 0: left_hip_yaw
-    -0.30,   # 1: left_hip_roll (centers CoM over left stance foot)
-    -0.42,   # 2: left_hip_pitch
+    +0.24,   # 1: left_hip_roll (positive keeps left sole flat, ncon=0)
+    -0.44,   # 2: left_hip_pitch
     0.02,    # 3: left_knee (tall straight stance leg)
-    0.40,    # 4: left_ankle
+    0.42,    # 4: left_ankle
     0.3491,  # 5: neck_pitch (HOME_FRAME)
     0.3491,  # 6: head_pitch (HOME_FRAME)
     0.00,    # 7: head_yaw
     0.00,    # 8: head_roll
-    0.28,    # 9: right_hip_yaw (turnout)
-    -0.20,   # 10: right_hip_roll (abduction clearance, self_ncon=0)
-    1.15,    # 11: right_hip_pitch (high forward thigh tuck)
-    -0.80,   # 12: right_knee (folded tuck)
-    0.45,    # 13: right_ankle (pointed toe)
+    0.00,    # 9: right_hip_yaw
+    -0.25,   # 10: right_hip_roll (abducts leg clearly outward, ncon=0)
+    1.35,    # 11: right_hip_pitch (clean open forward lift)
+    -0.45,   # 12: right_knee (open triangle, not crushed into belly)
+    0.25,    # 13: right_ankle (clean pointed foot)
 )
 _PASSE_TRACK_IDS = [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
 _PASSE_TRACK_SIGMAS = [0.18, 0.20, 0.20, 0.14, 0.14, 0.16, 0.16, 0.22, 0.20, 0.24, 0.24, 0.28]
@@ -12087,12 +12182,12 @@ def passe_envelope(phase: torch.Tensor) -> torch.Tensor:
     p = phase.clamp(0.0, 1.0)
     t_up = (p / 0.18).clamp(0.0, 1.0)
     k_up = t_up * t_up * (3.0 - 2.0 * t_up)
-    t_dn = ((p - 0.48) / 0.16).clamp(0.0, 1.0)
+    t_dn = ((p - 0.44) / 0.20).clamp(0.0, 1.0)
     k_dn = 1.0 - t_dn * t_dn * (3.0 - 2.0 * t_dn)
     return torch.where(
         p < 0.18,
         k_up,
-        torch.where(p < 0.48, torch.ones_like(p), torch.where(p < 0.64, k_dn, torch.zeros_like(p))),
+        torch.where(p < 0.44, torch.ones_like(p), torch.where(p < 0.64, k_dn, torch.zeros_like(p))),
     )
 
 
@@ -12142,13 +12237,18 @@ def passe_pose_reward(
     rf_z = rf_w[:, 2] - env.scene.terrain.env_origins[:, 2]
 
     fwd_xy = _back_kick_trunk_fwd_xy(asset.data.root_link_quat_w)
+    right_xy = torch.stack((fwd_xy[:, 1], -fwd_xy[:, 0]), dim=-1)
     rf_fwd = ((rf_w[:, :2] - lf_w[:, :2]) * fwd_xy).sum(dim=-1)
+    rf_out = ((rf_w[:, :2] - lf_w[:, :2]) * right_xy).sum(dim=-1)
 
-    rf_z_req = 0.008 + 0.115 * k
-    rf_z_score = torch.exp(-(((rf_z - rf_z_req) / 0.035) ** 2))
+    rf_z_req = 0.008 + 0.100 * k
+    rf_z_score = torch.exp(-(((rf_z - rf_z_req) / 0.030) ** 2))
 
-    rf_fwd_req = 0.048 * k
-    rf_fwd_score = torch.exp(-(((rf_fwd - rf_fwd_req) / 0.030) ** 2))
+    rf_fwd_req = 0.080 * k
+    rf_fwd_score = torch.exp(-(((rf_fwd - rf_fwd_req) / 0.028) ** 2))
+
+    rf_out_req = 0.100 - 0.020 * k
+    rf_out_score = torch.exp(-(((rf_out - rf_out_req) / 0.032) ** 2))
 
     jp = _servo_joint_pos(env, asset)
     jp_def = _servo_default_joint_pos(env, asset)
@@ -12158,8 +12258,8 @@ def passe_pose_reward(
     pose_score = torch.exp(-(((jp[:, _PASSE_TRACK_IDS] - q_tgt[:, _PASSE_TRACK_IDS]) / sig) ** 2)).mean(dim=-1)
 
     roll, pitch = _back_kick_trunk_rp(asset.data.root_link_quat_w)
-    roll_tgt = math.radians(-10.0) * k
-    trunk_score = torch.exp(-(((roll - roll_tgt) / 0.14) ** 2 + (pitch / 0.14) ** 2))
+    roll_tgt = math.radians(-26.0) * k
+    trunk_score = torch.exp(-(((roll - roll_tgt) / 0.22) ** 2 + (pitch / 0.10) ** 2))
 
     ang_vel_b = asset.data.root_link_ang_vel_b
     calm = torch.exp(-(torch.sum(ang_vel_b ** 2, dim=-1) / 0.25))
@@ -12167,21 +12267,24 @@ def passe_pose_reward(
 
     active = (k > 0.02).float()
     reward = active * (
-        0.32 * rf_z_score
+        0.26 * rf_z_score
         + 0.20 * rf_fwd_score
-        + 0.24 * pose_score
-        + 0.16 * trunk_score
-        + 0.08 * hold_calm
+        + 0.14 * rf_out_score
+        + 0.20 * pose_score
+        + 0.14 * trunk_score
+        + 0.06 * hold_calm
     )
 
     sensor = env.scene[sensor_name]
     found = sensor.data.found > 0
     tilt = torch.acos((-asset.data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
-    hold_mask = (phase >= 0.18) & (phase < 0.48)
+    hold_mask = (phase >= 0.18) & (phase < 0.44)
     hm = hold_mask if torch.any(hold_mask) else torch.ones_like(hold_mask)
     log = env.extras.setdefault("log", {})
     log["Metrics/passe_hold_rf_z_mm"] = torch.mean(rf_z[hm] * 1000.0)
     log["Metrics/passe_hold_rf_fwd_mm"] = torch.mean(rf_fwd[hm] * 1000.0)
+    log["Metrics/passe_hold_rf_out_mm"] = torch.mean(rf_out[hm] * 1000.0)
+    log["Metrics/passe_hold_pitch_deg"] = torch.mean(torch.rad2deg(pitch[hm]))
     log["Metrics/passe_hold_tilt_deg"] = torch.mean(torch.rad2deg(tilt[hm]))
     log["Metrics/passe_hold_l_contact"] = torch.mean(found[hm, 0].float())
     log["Metrics/passe_hold_r_contact"] = torch.mean(found[hm, 1].float())
@@ -12208,7 +12311,7 @@ def passe_stance_support_reward(
     z_score = torch.exp(-(((z - z_tgt) / 0.025) ** 2))
 
     support = torch.where(k > 0.08, l_contact, both_contact)
-    rest_w = ((phase - 0.58) / 0.06).clamp(0.0, 1.0)
+    rest_w = ((phase - 0.62) / 0.06).clamp(0.0, 1.0)
     return torch.nan_to_num((1.0 - rest_w) * (0.55 * support + 0.45 * z_score * l_contact), nan=0.0)
 
 
@@ -12218,10 +12321,10 @@ def passe_stand_rest_reward(
     stand_z: float = 0.115,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Reward settled HOME_FRAME upright rest during phi >= 0.56 with wide+narrow gradients."""
+    """Reward settled HOME_FRAME upright rest during phi >= 0.60 with wide+narrow gradients."""
     asset = env.scene[asset_cfg.name]
     phase, _ = _passe_phase_and_k(env)
-    gate = ((phase - 0.56) / 0.09).clamp(0.0, 1.0)
+    gate = ((phase - 0.60) / 0.08).clamp(0.0, 1.0)
 
     proj_g = asset.data.projected_gravity_b
     tilt = torch.acos((-proj_g[:, 2]).clamp(-1.0, 1.0))
@@ -12256,12 +12359,12 @@ def passe_stand_rest_reward(
     calm = torch.exp(-(torch.sum(lin_vel ** 2, dim=-1) / 0.04 + torch.sum(ang_vel ** 2, dim=-1) / 0.25))
 
     reward = gate * (
-        0.20 * upright
+        0.17 * upright
         + 0.20 * pose_score
-        + 0.20 * rf_down
+        + 0.165 * rf_down
         + 0.15 * both_grounded
         + 0.10 * align
-        + 0.075 * z_score * both_grounded
+        + 0.14 * z_score * both_grounded
         + 0.075 * calm * both_grounded
     )
 
@@ -12288,7 +12391,7 @@ def passe_right_foot_down_penalty(
 
     sensor = env.scene[sensor_name]
     r_contact = (sensor.data.found[:, 1] > 0).float()
-    win = ((phase >= 0.12) & (phase < 0.50)).float() * k
+    win = ((phase >= 0.12) & (phase < 0.45)).float() * k
     low_pen = (0.065 - rf_z).clamp(min=0.0) / 0.065
     return torch.nan_to_num(win * (r_contact + 1.5 * low_pen), nan=0.0)
 
@@ -12301,7 +12404,7 @@ def passe_rest_airborne_penalty(
     """Cost (>= 0) penalizing right foot airborne or trunk tilted in rest."""
     asset = env.scene[asset_cfg.name]
     phase, _ = _passe_phase_and_k(env)
-    gate = ((phase - 0.60) / 0.08).clamp(0.0, 1.0)
+    gate = ((phase - 0.64) / 0.08).clamp(0.0, 1.0)
     site_ids = _passe_site_ids(env, asset)
     rf_z = asset.data.site_pos_w[:, site_ids[1], 2] - env.scene.terrain.env_origins[:, 2]
     sensor = env.scene[sensor_name]
@@ -12380,6 +12483,17 @@ def passe_rest_feet_flat_penalty(
     return torch.nan_to_num(gate * feet_flat_penalty(env, asset_cfg=asset_cfg), nan=0.0)
 
 
+def passe_pitch_guard_penalty(
+    env: ManagerBasedRlEnv,
+    max_pitch_deg: float = 6.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) penalizing forward/backward trunk hunching (|pitch| > max_pitch_deg)."""
+    asset = env.scene[asset_cfg.name]
+    _, pitch = _back_kick_trunk_rp(asset.data.root_link_quat_w)
+    lim = math.radians(max_pitch_deg)
+    ex = (pitch.abs() - lim).clamp(min=0.0) / math.radians(8.0)
+    return torch.nan_to_num(ex ** 2 + 0.3 * ex, nan=0.0)
 
 
 
@@ -12388,3 +12502,610 @@ def passe_rest_feet_flat_penalty(
 
 
 
+
+
+
+
+# === Alternating 180° Graceful Upright Ballet Pivot Turn (Passé / Coupé Glide & Arabesque) ===
+# Zero-slip, zero-hop 8-step pure-turnout alternating single-leg hip-yaw rotation (+180 deg CCW)
+# matching the runtime `ground_pick` phase contract (`period = 5.0 s`, auto-exit phi=0.70 / 3.50 s).
+
+
+def _pivot_mirror_pose(q: tuple[float, ...]) -> tuple[float, ...]:
+    """Mirror a 14-DOF servo pose across the sagittal plane (L 0..4 <-> R 9..13)."""
+    out = [0.0] * 14
+    for i in range(5):
+        out[i] = -q[9 + i]
+        out[9 + i] = -q[i]
+    out[5] = q[5]
+    out[6] = q[6]
+    out[7] = -q[7]
+    out[8] = -q[8]
+    return tuple(out)
+
+
+# Pre-verified L/R poses in robot_allcollisions.xml (`self_ncon = 0`)
+# Upright low-lift (~29 mm) coupé glide for Passé pivot so trunk roll stays near vertical (<= 8 deg)
+_PIVOT_PASSE_L = (
+    0.00, -0.05, -0.4579, -0.0049, 0.453,
+    0.3491, 0.3491, 0.0, 0.0,
+    0.00, +0.05, +0.05, -1.00, -1.00,
+)
+_PIVOT_PASSE_R = _pivot_mirror_pose(_PIVOT_PASSE_L)
+
+_PIVOT_ARAB_L = (
+    0.00, +0.32, -0.40, 0.04, 0.40,
+    0.3491, 0.3491, 0.0, 0.0,
+    0.00, 0.00, -0.48, 0.85, -1.15,
+)
+_PIVOT_ARAB_R = _pivot_mirror_pose(_PIVOT_ARAB_L)
+
+_PIVOT_HY_MAX = math.radians(22.5)
+_PIVOT_HY_APEX_FREE = math.radians(14.0)
+_PIVOT_TARGET_YAW = 8.0 * _PIVOT_HY_MAX
+
+
+def _pivot_smoothstep(x: torch.Tensor) -> torch.Tensor:
+    t = x.clamp(0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _pivot_pulse(p: torch.Tensor, p0: float, p1: float, p2: float, p3: float) -> torch.Tensor:
+    up = _pivot_smoothstep((p - p0) / max(p1 - p0, 1e-6))
+    dn = 1.0 - _pivot_smoothstep((p - p2) / max(p3 - p2, 1e-6))
+    return torch.where(p < p1, up, torch.where(p < p2, torch.ones_like(p), dn)) * ((p >= p0) & (p < p3)).float()
+
+
+def pivot_phase_schedule(
+    phase: torch.Tensor,
+    n_steps: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return `(k_l, k_r, target_dyaw, l_hy_tgt, r_hy_tgt, rest_gate)` for Pure-Turnout pivot turns.
+
+    Supports:
+      - ``n_steps == 8`` (PassePivot Run 08): 4×2-step upright +180° cycles over ``[0.000, 0.600)``
+        (``S = 0.075``, ``0.375 s/step`` at ``5.0 s``), breaths at ``i * 0.075 + 0.0655``.
+      - ``n_steps == 4`` (ArabesquePivot Run 04): 2×2-step adagio +90° cycles over ``[0.000, 0.660)``
+        (``S = 0.165``, ``0.99 s/step`` = ``0.672 s`` lift/sweep + ``0.318 s`` breath at ``6.0 s``),
+        breaths at ``i * 0.165 + 0.1385``.
+    ``lhy ∈ [0°, +22.5°]`` and ``rhy ∈ [-22.5°, 0°]`` always (never pigeon-toed).
+    """
+    p = phase.clamp(0.0, 1.0)
+    hy = _PIVOT_HY_MAX
+    hy_ap = _PIVOT_HY_APEX_FREE
+    if n_steps not in (4, 8):
+        raise ValueError(f"Unsupported n_steps={n_steps}; expected 4 or 8")
+
+    k_l = torch.zeros_like(p)
+    k_r = torch.zeros_like(p)
+    target_dyaw = torch.full_like(p, float(n_steps) * hy)
+    l_hy_tgt = torch.zeros_like(p)
+    r_hy_tgt = torch.zeros_like(p)
+
+    if n_steps == 8:
+        step_span = 0.075
+        up_off, dn_off, end_off, u_off, u_dur, pre_dur, rel_dur = (
+            0.014, 0.042, 0.056, 0.008, 0.044, 0.018, 0.014
+        )
+        rest_start, rest_dur = 0.585, 0.045
+    else:
+        step_span = 0.165
+        up_off, dn_off, end_off, u_off, u_dur, pre_dur, rel_dur = (
+            0.036, 0.074, 0.112, 0.026, 0.068, 0.036, 0.032
+        )
+        rest_start, rest_dur = 0.640, 0.045
+
+    for i in range(n_steps - 1, -1, -1):
+        p0 = i * step_span
+        p_up = p0 + up_off
+        p_dn = p0 + dn_off
+        p_end = p0 + end_off
+        p_next = (i + 1) * step_span
+        u = _pivot_smoothstep((p - (p0 + u_off)) / u_dur)
+        in_slot = p < p_next
+        dy_i = i * hy + hy * u
+        target_dyaw = torch.where(in_slot, dy_i, target_dyaw)
+        if i % 2 == 0:
+            k_l = k_l + _pivot_pulse(p, p0, p_up, p_dn, p_end)
+            l_i = hy * u
+            a = -hy_ap * _pivot_smoothstep((p - p0) / pre_dur)
+            b = -hy_ap + (-hy + hy_ap) * _pivot_smoothstep((p - p_dn) / rel_dur)
+            r_i = torch.where(p < p0 + pre_dur, a, torch.where(p < p_dn, torch.full_like(p, -hy_ap), b))
+            l_hy_tgt = torch.where(in_slot, l_i, l_hy_tgt)
+            r_hy_tgt = torch.where(in_slot, r_i, r_hy_tgt)
+        else:
+            k_r = k_r + _pivot_pulse(p, p0, p_up, p_dn, p_end)
+            r_i = -hy * (1.0 - u)
+            a = hy + (hy_ap - hy) * _pivot_smoothstep((p - p0) / pre_dur)
+            b = hy_ap * (1.0 - _pivot_smoothstep((p - p_dn) / rel_dur))
+            l_i = torch.where(p < p0 + pre_dur, a, torch.where(p < p_dn, torch.full_like(p, hy_ap), b))
+            l_hy_tgt = torch.where(in_slot, l_i, l_hy_tgt)
+            r_hy_tgt = torch.where(in_slot, r_i, r_hy_tgt)
+
+    rest_gate = _pivot_smoothstep((p - rest_start) / rest_dur)
+    return k_l, k_r, target_dyaw, l_hy_tgt, r_hy_tgt, rest_gate
+
+
+def _pivot_n_steps(env: ManagerBasedRlEnv) -> int:
+    return int(getattr(env.command_manager.get_term("twist").cfg, "n_steps", 8))
+
+
+def _pivot_phase_and_sched(
+    env: ManagerBasedRlEnv,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    cmd = env.command_manager.get_command("twist")
+    phase = (torch.atan2(cmd[:, 1], cmd[:, 0]) / (2.0 * math.pi)) % 1.0
+    k_l, k_r, tgt_dyaw, l_hy, r_hy, rest_gate = pivot_phase_schedule(phase, n_steps=_pivot_n_steps(env))
+    return phase, k_l, k_r, tgt_dyaw, l_hy, r_hy, rest_gate
+
+
+def _pivot_site_ids(env: ManagerBasedRlEnv, asset) -> list[int]:
+    ids = getattr(env, "_pivot_foot_site_ids", None)
+    if ids is None:
+        ids, _ = asset.find_sites(["left_foot", "right_foot"], preserve_order=True)
+        env._pivot_foot_site_ids = list(ids)
+    return env._pivot_foot_site_ids
+
+
+def _pivot_update_spawn_ref(env: ManagerBasedRlEnv, asset) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return episode spawn XY and reference yaw (populated by PivotPhaseCommand.reset when active)."""
+    B = env.num_envs
+    if getattr(env, "_pivot_cmd_sets_spawn", False) and hasattr(env, "_pivot_spawn_xy") and env._pivot_spawn_xy.shape[0] == B:
+        return env._pivot_spawn_xy, env._pivot_spawn_yaw
+    xy = asset.data.root_link_pos_w[:, :2]
+    fwd_xy = _back_kick_trunk_fwd_xy(asset.data.root_link_quat_w)
+    yaw = torch.atan2(fwd_xy[:, 1], fwd_xy[:, 0])
+    if not hasattr(env, "_pivot_spawn_xy") or env._pivot_spawn_xy.shape[0] != B:
+        env._pivot_spawn_xy = xy.detach().clone()
+        env._pivot_spawn_yaw = yaw.detach().clone()
+    init_mask = env.episode_length_buf <= 1
+    if torch.any(init_mask):
+        env._pivot_spawn_xy[init_mask] = xy[init_mask].detach()
+        env._pivot_spawn_yaw[init_mask] = yaw[init_mask].detach()
+    return env._pivot_spawn_xy, env._pivot_spawn_yaw
+
+
+def _pivot_stance_free_indices(
+    k_l: torch.Tensor, k_r: torch.Tensor, env: ManagerBasedRlEnv
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    l_is_stance = k_l >= k_r
+    st_idx = torch.where(l_is_stance, 0, 1)
+    fr_idx = 1 - st_idx
+    bi = torch.arange(env.num_envs, device=env.device)
+    return st_idx, fr_idx, bi, l_is_stance
+
+
+def pivot_yaw_track_reward(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    min_arab_z: float = 0.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward tracking the CCW yaw trajectory cleanly on alternating single-leg support."""
+    asset = env.scene[asset_cfg.name]
+    phase, k_l, k_r, tgt_dyaw, _, _, _ = _pivot_phase_and_sched(env)
+    _, spawn_yaw = _pivot_update_spawn_ref(env, asset)
+    fwd_xy = _back_kick_trunk_fwd_xy(asset.data.root_link_quat_w)
+    cur_yaw = torch.atan2(fwd_xy[:, 1], fwd_xy[:, 0])
+    dyaw = torch.atan2(torch.sin(cur_yaw - spawn_yaw), torch.cos(cur_yaw - spawn_yaw))
+    err_yaw = torch.atan2(torch.sin(cur_yaw - (spawn_yaw + tgt_dyaw)), torch.cos(cur_yaw - (spawn_yaw + tgt_dyaw)))
+
+    score = 0.70 * torch.exp(-((err_yaw / 0.14) ** 2)) + 0.30 * torch.exp(-((err_yaw / 0.45) ** 2))
+
+    sensor = env.scene[sensor_name]
+    found = sensor.data.found > 0
+    st_idx, fr_idx, bi, _ = _pivot_stance_free_indices(k_l, k_r, env)
+    st_cnt = found[bi, st_idx]
+    fr_cnt = found[bi, fr_idx]
+    single_leg_ok = (st_cnt & (~fr_cnt)).float()
+
+    k_max = torch.maximum(k_l, k_r)
+    if min_arab_z > 0.0:
+        site_ids = _pivot_site_ids(env, asset)
+        feet_pos_w = asset.data.site_pos_w[:, site_ids, :]
+        z_feet = feet_pos_w[:, :, 2] - env.scene.terrain.env_origins[:, 2:3]
+        fr_z = z_feet[bi, fr_idx]
+        fr_fwd = ((feet_pos_w[bi, fr_idx, :2] - feet_pos_w[bi, st_idx, :2]) * fwd_xy).sum(dim=-1)
+        lift_gate = ((fr_z - 0.030) / max(min_arab_z - 0.030, 1e-3)).clamp(0.0, 1.0)
+        back_gate = ((-fr_fwd + 0.010) / 0.065).clamp(0.0, 1.0)
+        arab_gate = single_leg_ok * (0.20 + 0.80 * (0.60 * lift_gate + 0.40 * back_gate))
+        gate = torch.where(k_max > 0.60, 0.10 + 0.90 * arab_gate, torch.ones_like(k_max))
+    else:
+        gate = torch.where(k_max > 0.60, 0.15 + 0.85 * single_leg_ok, torch.ones_like(k_max))
+    reward = score * gate
+
+    hold_mask = k_max > 0.70
+    hm = hold_mask if torch.any(hold_mask) else torch.ones_like(hold_mask)
+    end_mask = phase >= (0.62 if _pivot_n_steps(env) == 8 else 0.67)
+
+    end_yaw_abs = torch.where(dyaw < -1.0, dyaw + 2.0 * math.pi, dyaw)
+    full_mask = getattr(env, "_pivot_is_full_ep", torch.ones(env.num_envs, dtype=torch.bool, device=env.device))
+    full_end = full_mask & end_mask
+    log = env.extras.setdefault("log", {})
+    log["Metrics/pivot_end_yaw_deg"] = (
+        torch.mean(torch.rad2deg(end_yaw_abs[end_mask]))
+        if torch.any(end_mask)
+        else torch.tensor(0.0, device=env.device)
+    )
+    log["Metrics/pivot_phase_max"] = torch.max(phase)
+    log["Metrics/pivot_full_phase_max"] = (
+        torch.max(phase[full_mask]) if torch.any(full_mask) else torch.tensor(0.0, device=env.device)
+    )
+    log["Metrics/pivot_full_end_yaw_deg"] = (
+        torch.mean(torch.rad2deg(end_yaw_abs[full_end]))
+        if torch.any(full_end)
+        else torch.tensor(0.0, device=env.device)
+    )
+    log["Metrics/pivot_yaw_err_deg"] = torch.mean(torch.rad2deg(err_yaw.abs()))
+    log["Metrics/pivot_free_contact_hold"] = torch.mean(fr_cnt[hm].float())
+    log["Metrics/pivot_stance_contact_hold"] = torch.mean(st_cnt[hm].float())
+    return torch.nan_to_num(reward, nan=0.0)
+
+
+def pivot_hip_yaw_track_reward(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Always-on tight tracking of left & right hip_yaw pre-wind / sweep targets across all phases."""
+    asset = env.scene[asset_cfg.name]
+    _, _, _, _, l_hy, r_hy, _ = _pivot_phase_and_sched(env)
+    jp = _servo_joint_pos(env, asset)
+    err_l = jp[:, 0] - l_hy
+    err_r = jp[:, 9] - r_hy
+    score = 0.5 * (torch.exp(-((err_l / 0.10) ** 2)) + torch.exp(-((err_r / 0.10) ** 2)))
+    log = env.extras.setdefault("log", {})
+    log["Metrics/pivot_hip_yaw_err_deg"] = torch.mean(torch.rad2deg(0.5 * (err_l.abs() + err_r.abs())))
+    return torch.nan_to_num(score, nan=0.0)
+
+
+def pivot_pose_reward(
+    env: ManagerBasedRlEnv,
+    style: str = "passe",
+    sensor_name: str = "feet_ground_contact",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward mirrored Passé or Arabesque single-leg pivot poses + pre-wound hip_yaw targets."""
+    if style not in ("passe", "arabesque"):
+        raise ValueError(f"Unknown pivot style: {style}")
+    asset = env.scene[asset_cfg.name]
+    _, k_l, k_r, _, l_hy, r_hy, rest_gate = _pivot_phase_and_sched(env)
+    site_ids = _pivot_site_ids(env, asset)
+    feet_pos_w = asset.data.site_pos_w[:, site_ids, :]
+    z_feet = feet_pos_w[:, :, 2] - env.scene.terrain.env_origins[:, 2:3]
+
+    st_idx, fr_idx, bi, l_is_stance = _pivot_stance_free_indices(k_l, k_r, env)
+    st_xy = feet_pos_w[bi, st_idx, :2]
+    fr_xy = feet_pos_w[bi, fr_idx, :2]
+    fr_z = z_feet[bi, fr_idx]
+
+    fwd_xy = _back_kick_trunk_fwd_xy(asset.data.root_link_quat_w)
+    fr_fwd = ((fr_xy - st_xy) * fwd_xy).sum(dim=-1)
+
+    k_max = torch.maximum(k_l, k_r)
+    if style == "passe":
+        pose_l_t = torch.tensor(_PIVOT_PASSE_L, device=env.device)
+        pose_r_t = torch.tensor(_PIVOT_PASSE_R, device=env.device)
+        fr_z_req = 0.004 + 0.030 * k_max
+        fr_fwd_req = 0.008 * k_max
+        roll_tgt = torch.zeros_like(k_max)
+        pitch_tgt = torch.zeros_like(k_max)
+    else:
+        pose_l_t = torch.tensor(_PIVOT_ARAB_L, device=env.device)
+        pose_r_t = torch.tensor(_PIVOT_ARAB_R, device=env.device)
+        fr_z_req = 0.008 + 0.122 * k_max
+        fr_fwd_req = -0.072 * k_max
+        roll_tgt = math.radians(-24.0) * k_l + math.radians(24.0) * k_r
+        pitch_tgt = math.radians(4.0) * k_max
+
+    jp = _servo_joint_pos(env, asset)
+    jp_def = _servo_default_joint_pos(env, asset)
+    w_def = (1.0 - k_l - k_r).clamp(min=0.0).unsqueeze(-1)
+    q_tgt = w_def * jp_def + k_l.unsqueeze(-1) * pose_l_t.unsqueeze(0) + k_r.unsqueeze(-1) * pose_r_t.unsqueeze(0)
+    q_tgt[:, 0] = l_hy
+    q_tgt[:, 9] = r_hy
+
+    # Free only stance hip_pitch/ankle during single-leg balance while keeping head & neck poised.
+    jw = torch.ones_like(jp)
+    l_bal = k_l > 0.10
+    r_bal = k_r > 0.10
+    jw[l_bal, 2] = 0.0
+    jw[l_bal, 4] = 0.0
+    jw[r_bal, 11] = 0.0
+    jw[r_bal, 13] = 0.0
+    pose_score = (torch.exp(-(((jp - q_tgt) / 0.24) ** 2)) * jw).sum(dim=-1) / jw.sum(dim=-1).clamp(min=1.0)
+    if style == "passe":
+        fr_z_score = torch.exp(-(((fr_z - fr_z_req) / 0.016) ** 2))
+        fr_reach_score = torch.exp(-(((fr_fwd - fr_fwd_req) / 0.024) ** 2))
+    else:
+        fr_z_score = (
+            0.5 * torch.exp(-(((fr_z - fr_z_req) / 0.085) ** 2))
+            + 0.5 * torch.exp(-(((fr_z - fr_z_req) / 0.032) ** 2))
+        )
+        fr_reach_score = (
+            0.5 * torch.exp(-(((fr_fwd - fr_fwd_req) / 0.085) ** 2))
+            + 0.5 * torch.exp(-(((fr_fwd - fr_fwd_req) / 0.032) ** 2))
+        )
+
+    roll, pitch = _back_kick_trunk_rp(asset.data.root_link_quat_w)
+    trunk_score = torch.exp(
+        -(((roll - roll_tgt) / (0.14 if style == "passe" else 0.25)) ** 2 + ((pitch - pitch_tgt) / (0.16 if style == "passe" else 0.28)) ** 2)
+    )
+
+    ang_vel_b = asset.data.root_link_ang_vel_b
+    calm = torch.exp(-(torch.sum(ang_vel_b ** 2, dim=-1) / 0.25))
+    hold_calm = torch.where(k_max > 0.70, calm, torch.ones_like(calm))
+
+    active = 1.0 - rest_gate
+    if style == "passe":
+        reward = active * (
+            0.30 * fr_z_score
+            + 0.18 * fr_reach_score
+            + 0.30 * pose_score
+            + 0.14 * trunk_score
+            + 0.08 * hold_calm
+        )
+    else:
+        arab_prog = 0.5 * fr_z_score + 0.5 * fr_reach_score
+        reward = active * (
+            0.28 * fr_z_score
+            + 0.24 * fr_reach_score
+            + 0.18 * (fr_z_score * fr_reach_score)
+            + (0.18 * pose_score + 0.08 * trunk_score + 0.04 * hold_calm) * (0.25 + 0.75 * arab_prog)
+        )
+
+    hold_mask = k_max > 0.70
+    hm = hold_mask if torch.any(hold_mask) else torch.ones_like(hold_mask)
+    log = env.extras.setdefault("log", {})
+    log["Metrics/pivot_hold_free_z_mm"] = torch.mean(fr_z[hm] * 1000.0)
+    log["Metrics/pivot_hold_reach_mm"] = torch.mean(fr_fwd[hm] * 1000.0)
+    return torch.nan_to_num(reward, nan=0.0)
+
+
+def pivot_stance_support_reward(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    stand_z: float = 0.115,
+    apex_z: float = 0.128,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward solid alternating stance support AND centered double-support transfer breaths before phi=0.685."""
+    asset = env.scene[asset_cfg.name]
+    phase, k_l, k_r, _, _, _, rest_gate = _pivot_phase_and_sched(env)
+    sensor = env.scene[sensor_name]
+    found = sensor.data.found > 0
+    st_idx, _, bi, _ = _pivot_stance_free_indices(k_l, k_r, env)
+    st_contact = found[bi, st_idx].float()
+    both_contact = (found[:, 0] & found[:, 1]).float()
+
+    k_max = torch.maximum(k_l, k_r)
+    z = asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    z_tgt = stand_z + (apex_z - stand_z) * k_max
+    z_score = torch.exp(-(((z - z_tgt) / 0.016) ** 2))
+
+    proj_g = asset.data.projected_gravity_b
+    tilt = torch.acos((-proj_g[:, 2]).clamp(-1.0, 1.0))
+    ds_upright = both_contact * (0.5 + 0.5 * torch.exp(-((tilt / 0.25) ** 2)))
+
+    support = torch.where(k_max > 0.15, st_contact, ds_upright)
+    height_cnt = torch.where(k_max > 0.15, st_contact, both_contact)
+    return torch.nan_to_num((1.0 - rest_gate) * (0.55 * support + 0.45 * z_score * height_cnt), nan=0.0)
+
+
+def pivot_stand_rest_reward(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    stand_z: float = 0.115,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward upright HOME_FRAME parallel rest at +90° yaw during phi >= 0.64."""
+    asset = env.scene[asset_cfg.name]
+    phase, _, _, _, _, _, rest_gate = _pivot_phase_and_sched(env)
+    _, spawn_yaw = _pivot_update_spawn_ref(env, asset)
+
+    proj_g = asset.data.projected_gravity_b
+    tilt = torch.acos((-proj_g[:, 2]).clamp(-1.0, 1.0))
+    upright = 0.5 * torch.exp(-((tilt / 0.45) ** 2)) + 0.5 * torch.exp(-((tilt / 0.12) ** 2))
+
+    z = asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    z_score = torch.exp(-(((z - stand_z) / 0.020) ** 2))
+
+    jp = _servo_joint_pos(env, asset)
+    jp_def = _servo_default_joint_pos(env, asset)
+    j_err = jp - jp_def
+    pose_score = (
+        0.5 * torch.exp(-((j_err / 0.55) ** 2)).mean(dim=-1)
+        + 0.5 * torch.exp(-((j_err / 0.15) ** 2)).mean(dim=-1)
+    )
+
+    site_ids = _pivot_site_ids(env, asset)
+    feet_pos_w = asset.data.site_pos_w[:, site_ids, :]
+    fwd_xy = _back_kick_trunk_fwd_xy(asset.data.root_link_quat_w)
+    stagger = ((feet_pos_w[:, 0, :2] - feet_pos_w[:, 1, :2]) * fwd_xy).sum(dim=-1).abs()
+    align = torch.exp(-((stagger / 0.025) ** 2))
+
+    n_steps = _pivot_n_steps(env)
+    target_yaw = float(n_steps) * _PIVOT_HY_MAX
+    cur_yaw = torch.atan2(fwd_xy[:, 1], fwd_xy[:, 0])
+    yaw_err = torch.atan2(
+        torch.sin(cur_yaw - (spawn_yaw + target_yaw)),
+        torch.cos(cur_yaw - (spawn_yaw + target_yaw)),
+    )
+    yaw_score = 0.5 * torch.exp(-((yaw_err / 0.45) ** 2)) + 0.5 * torch.exp(-((yaw_err / 0.14) ** 2))
+
+    sensor = env.scene[sensor_name]
+    both_grounded = (sensor.data.found > 0).all(dim=-1).float()
+
+    lin_vel = asset.data.root_link_lin_vel_w
+    ang_vel = asset.data.root_link_ang_vel_b
+    calm = torch.exp(-(torch.sum(lin_vel ** 2, dim=-1) / 0.04 + torch.sum(ang_vel ** 2, dim=-1) / 0.25))
+
+    reward = rest_gate * (
+        0.16 * upright
+        + 0.16 * pose_score
+        + 0.18 * yaw_score
+        + 0.12 * both_grounded
+        + 0.08 * align
+        + 0.22 * z_score * both_grounded
+        + 0.08 * calm * both_grounded
+    )
+
+    rm = phase >= (0.64 if n_steps == 8 else 0.69)
+    rm = rm if torch.any(rm) else torch.ones_like(rm)
+    log = env.extras.setdefault("log", {})
+    log["Metrics/pivot_rest_z_mm"] = torch.mean(z[rm] * 1000.0)
+    log["Metrics/pivot_rest_tilt_deg"] = torch.mean(torch.rad2deg(tilt[rm]))
+    log["Metrics/pivot_rest_stagger_mm"] = torch.mean(stagger[rm] * 1000.0)
+    return torch.nan_to_num(reward, nan=0.0)
+
+
+def pivot_free_foot_down_penalty(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    min_free_z: float = 0.022,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) penalizing free-foot contact or low height during single-leg pivot hold."""
+    asset = env.scene[asset_cfg.name]
+    _, k_l, k_r, _, _, _, _ = _pivot_phase_and_sched(env)
+    site_ids = _pivot_site_ids(env, asset)
+    z_feet = asset.data.site_pos_w[:, site_ids, 2] - env.scene.terrain.env_origins[:, 2:3]
+    st_idx, fr_idx, bi, _ = _pivot_stance_free_indices(k_l, k_r, env)
+    del st_idx
+    fr_z = z_feet[bi, fr_idx]
+
+    sensor = env.scene[sensor_name]
+    fr_contact = (sensor.data.found[bi, fr_idx] > 0).float()
+    k_max = torch.maximum(k_l, k_r)
+    win = (k_max > 0.80).float() * k_max
+    low_pen = (min_free_z - fr_z).clamp(min=0.0) / max(min_free_z, 1e-4)
+    return torch.nan_to_num(win * (fr_contact + 1.5 * low_pen), nan=0.0)
+
+
+def pivot_stance_hop_penalty(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) penalizing stance foot hopping or lifting during single-leg sweeps."""
+    asset = env.scene[asset_cfg.name]
+    _, k_l, k_r, _, _, _, _ = _pivot_phase_and_sched(env)
+    site_ids = _pivot_site_ids(env, asset)
+    z_feet = asset.data.site_pos_w[:, site_ids, 2] - env.scene.terrain.env_origins[:, 2:3]
+    st_idx, _, bi, _ = _pivot_stance_free_indices(k_l, k_r, env)
+    st_z = z_feet[bi, st_idx]
+
+    sensor = env.scene[sensor_name]
+    st_air = (sensor.data.found[bi, st_idx] == 0).float()
+    excess_z = (st_z - 0.010).clamp(min=0.0) / 0.015
+    k_max = torch.maximum(k_l, k_r)
+    active = (k_max > 0.25).float()
+    return torch.nan_to_num(active * (st_air + 1.5 * excess_z), nan=0.0)
+
+
+def pivot_stance_slip_penalty(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) penalizing stance-foot XY sliding and world yaw twist on the floor."""
+    asset = env.scene[asset_cfg.name]
+    _, k_l, k_r, _, _, _, _ = _pivot_phase_and_sched(env)
+    site_ids = _pivot_site_ids(env, asset)
+    st_idx, _, bi, _ = _pivot_stance_free_indices(k_l, k_r, env)
+
+    v_xy = torch.linalg.norm(asset.data.site_lin_vel_w[:, site_ids, :2][bi, st_idx], dim=-1)
+    wz_foot = asset.data.site_ang_vel_w[:, site_ids, 2][bi, st_idx].abs()
+
+    sensor = env.scene[sensor_name]
+    st_cnt = (sensor.data.found[bi, st_idx] > 0).float()
+    k_max = torch.maximum(k_l, k_r)
+    active = (k_max > 0.20).float() * st_cnt
+
+    slip_cost = ((v_xy - 0.015).clamp(min=0.0) / 0.05).clamp(max=4.0) + 0.8 * ((wz_foot - 0.15).clamp(min=0.0) / 0.30).clamp(max=4.0)
+    log = env.extras.setdefault("log", {})
+    hm = k_max > 0.60
+    hm = hm if torch.any(hm) else torch.ones_like(hm)
+    log["Metrics/pivot_stance_vxy_mm_s"] = torch.mean(v_xy[hm] * 1000.0)
+    log["Metrics/pivot_stance_wz_deg_s"] = torch.mean(torch.rad2deg(wz_foot[hm]))
+    return torch.nan_to_num(active * slip_cost, nan=0.0)
+
+
+def pivot_stay_in_place_penalty(
+    env: ManagerBasedRlEnv,
+    max_drift: float = 0.025,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) penalizing trunk XY drift beyond max_drift from spawn XY."""
+    asset = env.scene[asset_cfg.name]
+    spawn_xy, _ = _pivot_update_spawn_ref(env, asset)
+    drift = torch.linalg.norm(asset.data.root_link_pos_w[:, :2] - spawn_xy, dim=-1)
+    return torch.nan_to_num((drift - max_drift).clamp(min=0.0) / 0.03, nan=0.0)
+
+
+def pivot_rest_airborne_penalty(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) penalizing airborne feet, tilted trunk, or crouching low in rest."""
+    asset = env.scene[asset_cfg.name]
+    phase, _, _, _, _, _, _ = _pivot_phase_and_sched(env)
+    gate_start = 0.61 if _pivot_n_steps(env) == 8 else 0.67
+    gate = ((phase - gate_start) / 0.04).clamp(0.0, 1.0)
+    sensor = env.scene[sensor_name]
+    any_air = (~(sensor.data.found > 0).all(dim=-1)).float()
+    tilt = torch.acos((-asset.data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+    tilt_ex = (tilt - math.radians(10.0)).clamp(min=0.0) / 0.35
+    z = asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    low_z = (0.105 - z).clamp(min=0.0) / 0.02
+    return torch.nan_to_num(gate * (any_air + 0.5 * tilt_ex + 2.0 * low_z), nan=0.0)
+
+
+def pivot_rest_feet_flat_penalty(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) applying feet_flat_penalty during settled rest."""
+    phase, _, _, _, _, _, _ = _pivot_phase_and_sched(env)
+    gate_start = 0.62 if _pivot_n_steps(env) == 8 else 0.68
+    gate = ((phase - gate_start) / 0.04).clamp(0.0, 1.0)
+    return torch.nan_to_num(gate * feet_flat_penalty(env, asset_cfg=asset_cfg), nan=0.0)
+
+
+def pivot_head_poise_penalty(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) keeping head & neck upright and proud near HOME_FRAME without drooping."""
+    asset = env.scene[asset_cfg.name]
+    jp = _servo_joint_pos(env, asset)
+    jp_def = _servo_default_joint_pos(env, asset)
+    jv = asset.data.joint_vel[:, _servo_joint_ids(env, asset)]
+    pos_err = torch.sum((jp[:, 5:9] - jp_def[:, 5:9]) ** 2, dim=-1)
+    droop = (-0.18 - jp[:, 5]).clamp(min=0.0) ** 2
+    head_drop = (jp[:, 6] - 0.58).clamp(min=0.0) ** 2
+    vel_err = 0.03 * torch.sum(jv[:, 5:9] ** 2, dim=-1)
+    log = env.extras.setdefault("log", {})
+    log["Metrics/pivot_neck_pitch_min_deg"] = torch.rad2deg(torch.min(jp[:, 5]))
+    log["Metrics/pivot_neck_pitch_mean_deg"] = torch.rad2deg(torch.mean(jp[:, 5]))
+    log["Metrics/pivot_head_pitch_max_deg"] = torch.rad2deg(torch.max(jp[:, 6]))
+    return torch.nan_to_num(pos_err + 4.0 * droop + 4.0 * head_drop + vel_err, nan=0.0)
+
+
+def pivot_trunk_roll_penalty(
+    env: ManagerBasedRlEnv,
+    max_roll_deg: float = 8.0,
+    max_pitch_deg: float = 8.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0) penalizing excessive lateral roll or sagittal pitch waddle during upright pivot turns."""
+    asset = env.scene[asset_cfg.name]
+    roll, pitch = _back_kick_trunk_rp(asset.data.root_link_quat_w)
+    r_lim = math.radians(max_roll_deg)
+    p_lim = math.radians(max_pitch_deg)
+    roll_ex = (roll.abs() - r_lim).clamp(min=0.0) / r_lim
+    pitch_ex = (pitch.abs() - p_lim).clamp(min=0.0) / p_lim
+    log = env.extras.setdefault("log", {})
+    log["Metrics/pivot_max_abs_roll_deg"] = torch.rad2deg(torch.max(roll.abs()))
+    log["Metrics/pivot_mean_abs_roll_deg"] = torch.rad2deg(torch.mean(roll.abs()))
+    return torch.nan_to_num(roll_ex ** 2 + 0.5 * (pitch_ex ** 2) + 0.3 * roll_ex, nan=0.0)

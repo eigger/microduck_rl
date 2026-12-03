@@ -23,7 +23,7 @@ def test_passe_registered() -> None:
 
 
 def test_passe_envelope_boundaries() -> None:
-    phases = torch.tensor([0.0, 0.18, 0.33, 0.48, 0.64, 0.70, 0.99])
+    phases = torch.tensor([0.0, 0.18, 0.33, 0.44, 0.64, 0.70, 0.99])
     vals = passe_envelope(phases)
     assert vals[0].item() == pytest.approx(0.0, abs=1e-6)
     assert vals[1].item() == pytest.approx(1.0, abs=1e-6)
@@ -100,6 +100,7 @@ def test_passe_reward_signs_physics_and_terminations() -> None:
         "passe_stay_in_place",
         "passe_heel_rock",
         "passe_head_poise",
+        "passe_pitch_guard",
         "passe_rest_feet_flat",
         "body_ang_vel",
         "angular_momentum",
@@ -126,4 +127,4 @@ def test_passe_reward_signs_physics_and_terminations() -> None:
             assert act.delay_min_lag == 0
     assert "expand_bam_friction_fields" in cfg.events
     assert "nan_state" in cfg.terminations
-    assert cfg.terminations["fell_over"].params["limit_angle"] == pytest.approx(math.radians(40.0))
+    assert cfg.terminations["fell_over"].params["limit_angle"] == pytest.approx(math.radians(50.0))
